@@ -7,6 +7,7 @@
 // - تست سلامت با Xray: هر کانفیگ از داخل یک inbound محلی به TEST_URL فرستاده میشه
 //   و اگه تاخیر بیشتر از MAX_DELAY_MS باشه یا شکست بخوره، ناسالم حساب میشه
 // - hy2: اگه Xray پشتیبانیش کنه با همون تست Xray سنجیده میشه، وگرنه فقط تست TCP
+// - کلید هر کانفیگ = پروتکل + host + port + credential (بدون remark)، تا کانفیگ‌های تکراری با اسم متفاوت دوباره تست نشن
 // - وضعیت در فایل state نگه داشته میشه:
 //   used: کانفیگ‌های ثبت‌شده (دائمی)
 //   rejected: کانفیگ‌هایی که سرور با 400 رد کرده (دائمی، چون تکراری یا نامعتبرن)
@@ -160,7 +161,7 @@ async function main() {
     function nextCandidate(proto) {
       while (cursors[proto] < pools[proto].length) {
         const rawUrl = pools[proto][cursors[proto]++];
-        const hash = sha256(rawUrl);
+        const hash = sha256(identityOf(rawUrl, proto));
         if (isSkipped(hash)) continue;
         seenNow.add(hash);
         return { rawUrl, hash, proto };
@@ -487,6 +488,27 @@ function parseSSOutbound(url) {
     protocol: "shadowsocks",
     settings: { servers: [{ address: host, port, method, password }] }
   };
+}
+
+// هویت کانفیگ: پروتکل + host + port + credential (UUID یا پسورد)، بدون اسم (remark)
+// چون سرور کانفیگی رو که credential ش قبلاً ثبت شده، حتی با اسم متفاوت رد می‌کنه
+function identityOf(url, proto) {
+  try {
+    if (proto === "vmess") {
+      const j = JSON.parse(atobUnicode(url.slice("vmess://".length)));
+      return `vmess|${j.add}|${Number(j.port)}|${j.id}`;
+    }
+    if (proto === "ss") {
+      const s = parseSSOutbound(url).settings.servers[0];
+      return `ss|${s.address}|${s.port}|${s.method}|${s.password}`;
+    }
+    const u = new URL(url);
+    const cred = decodeURIComponent(u.username);
+    return `${proto}|${u.hostname}|${u.port}|${cred}`;
+  } catch (e) {
+    // اگه پارس نشد، کل URL بدون اسم رو هویت در نظر می‌گیریم
+    return `${proto}|raw|${url.replace(/#.*$/s, "")}`;
+  }
 }
 
 // تنظیمات transport و security برای Xray
