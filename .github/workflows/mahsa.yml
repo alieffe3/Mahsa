@@ -38,11 +38,21 @@ jobs:
           rm -f xray.zip
           bin/xray version
 
+      # ناسالم‌ها توی کش گیت‌هاب نگه داشته میشن؛ هر اجرا کلید جدید می‌گیره و آخرین کش قبلی restore میشه
+      - name: Restore failed-candidates cache
+        uses: actions/cache@v4
+        with:
+          path: cache/mahsa-failed.json
+          key: mahsa-failed-${{ github.run_id }}
+          restore-keys: |
+            mahsa-failed-
+
       - name: Run submitter
         env:
           MAHSA_API_KEY: ${{ secrets.MAHSA_API_KEY }}
           SOURCES: ${{ vars.SOURCES }}
           STATE_FILE: state/mahsa-state.json
+          FAILED_FILE: cache/mahsa-failed.json
           XRAY_BIN: bin/xray
         run: node scripts/mahsa.mjs
 
