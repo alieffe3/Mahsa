@@ -4,25 +4,37 @@
 // - از منابع (SOURCES) کانفیگ می‌گیره و بر اساس پروتکل دسته‌بندی می‌کنه
 // - سهمیه روزانه: 300 vless, 200 ss, 200 trojan, 200 hy2, 100 vmess = 1000 (کمبود با vless پر میشه)
 // - پیشرفت سهمیه‌ی هر روز و لیست کانفیگ‌های استفاده‌شده در فایل state نگه داشته میشه
-//   (جایگزین Cloudflare KV؛ workflow این فایل رو commit می‌کنه)
 // - اول اسم (remark) رو با فرمت سخت‌گیرانه عوض می‌کنه
-// - بعد تست سلامت TCP می‌گیره (فقط برای vless/vmess/trojan/ss - hy2 چون UDP هست تست نمیشه)
-// - اگه کاندید سالم نبود یا ثبتش رد شد، همون اجرا کاندید بعدی رو امتحان می‌کنه
+// - تست سلامت با Xray: هر کانفیگ از داخل یک inbound محلی به TEST_URL فرستاده میشه
+//   و اگه تاخیر بیشتر از MAX_DELAY_MS باشه یا شکست بخوره، حذف میشه
+// - hy2: اگه Xray پشتیبانیش کنه با همون تست Xray سنجیده میشه، وگرنه فقط تست TCP
+// - تست‌ها موازی اجرا میشن (PARALLEL_TESTS) و تعدادشون در هر اجرا محدوده (MAX_TESTS_PER_RUN)
 // ============================================================
 
 import { connect } from "node:net";
 import { createHash } from "node:crypto";
-import { readFile, writeFile, mkdir, appendFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile, writeFile, mkdir, appendFile, mkdtemp, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileP = promisify(execFile);
 
 const STATE_FILE = process.env.STATE_FILE || "state/mahsa-state.json";
+const XRAY_BIN = process.env.XRAY_BIN || "bin/xray";
 const ADS_URL = "t.me/uciranir";
 const REMARK_PREFIX = "Telegram: @Uciranir";
 const REQUIRED = { vless: 300, ss: 200, trojan: 200, hy2: 200, vmess: 100 };
 const ORDER = ["vless", "ss", "trojan", "hy2", "vmess"];
-const HEALTH_TIMEOUT_MS = 3000;
 const DAILY_TOTAL = 1000;
 const CONFIGS_PER_RUN = 50;
+const TEST_URL = "https://www.gstatic.com/generate_204";
+const MAX_DELAY_MS = 1500;
+const PARALLEL_TESTS = 8;
+const MAX_TESTS_PER_RUN = 200;
+const BASE_PORT = 10800;
+const HEALTH_TIMEOUT_MS = 3000; // تست TCP برای hy2 وقتی Xray پشتیبانی نکنه
 
 // ==== وضعیت (state) ====
 
@@ -46,7 +58,7 @@ async function loadState() {
 }
 
 async function saveState(state, usedSet) {
-  // فقط پیشرفت امروز نگه‌داری میشه (مثل TTL قبلی در KV)
+  // فقط پیشرفت امروز نگه‌داری میشه
   const today = tehranDateKey();
   const progress = {};
   if (state.progress[today]) progress[today] = state.progress[today];
@@ -66,7 +78,7 @@ async function main() {
   state.progress[today] ??= { vless: 0, ss: 0, trojan: 0, hy2: 0, vmess: 0, total: 0 };
   const progress = state.progress[today];
   const usedSet = new Set(state.used);
-  const debug = { sources: [], submitErrors: [], healthErrors: [] };
+  const debug = { sources: [], submitErrors: [], healthErrors: [], delays: [], tests: 0, hy2Mode: null };
   const submissions = [];
   let message;
 
@@ -98,74 +110,117 @@ async function main() {
     for (const p in pools) pools[p] = shuffle(pools[p]);
     debug.poolCounts = Object.fromEntries(Object.entries(pools).map(([k, v]) => [k, v.length]));
 
+    // 2) بررسی پشتیبانی hy2 در Xray (یک بار در شروع اجرا)
+    const hy2Xray = await detectHy2Support(debug);
+    debug.hy2Mode = hy2Xray ? "xray" : "tcp";
+
     const cursors = { vless: 0, ss: 0, trojan: 0, hy2: 0, vmess: 0 };
     const seenNow = new Set();
 
-    // یکی‌یکی از یه دسته کاندید بده (تا وقتی یکی پیدا بشه که قبلاً استفاده نشده)
-    async function nextCandidate(proto) {
+    // یکی کاندید بده که در این اجرا قبلاً دیده نشده و قبلاً ثبت نشده
+    function nextCandidate(proto) {
       while (cursors[proto] < pools[proto].length) {
         const rawUrl = pools[proto][cursors[proto]++];
         const hash = sha256(rawUrl);
         if (seenNow.has(hash) || usedSet.has(hash)) continue;
         seenNow.add(hash);
-        return { rawUrl, hash };
+        return { rawUrl, hash, proto };
       }
       return null;
     }
 
-    // یک دسته رو امتحان می‌کنه: کاندیدها یکی‌یکی رنیم+تست+ثبت میشن تا یکی موفق بشه یا منبع تموم بشه
-    async function tryCategory(proto) {
-      while (true) {
-        const cand = await nextCandidate(proto);
-        if (!cand) return { success: false };
-
-        const remarked = setRemark(cand.rawUrl, REMARK_PREFIX);
-
-        // تست سلامت (hy2 چون UDP/QUIC هست رد میشه)
-        let healthy = true;
-        if (proto !== "hy2") {
-          const hp = parseHostPort(remarked, proto);
-          if (!hp) {
-            healthy = false;
-            if (debug.healthErrors.length < 5) debug.healthErrors.push({ proto, reason: "parseHostPort failed", url: cand.rawUrl.slice(0, 60) });
-          } else {
-            const result = await isHealthy(hp.host, hp.port);
-            healthy = result.healthy;
-            if (!healthy && debug.healthErrors.length < 5) {
-              debug.healthErrors.push({ proto, host: hp.host, port: hp.port, reason: result.reason });
-            }
+    // یک دسته‌ی کاندید بگیر، به‌صورت round-robin بین پروتکل‌های باز
+    function takeBatch(protos, n) {
+      const batch = [];
+      let progressed = true;
+      while (batch.length < n && progressed) {
+        progressed = false;
+        for (const proto of protos) {
+          if (batch.length >= n) break;
+          const c = nextCandidate(proto);
+          if (c) {
+            batch.push(c);
+            progressed = true;
           }
         }
-        if (!healthy) continue;
-
-        const submitResult = await submitConfig(remarked);
-        if (submitResult.ok) {
-          usedSet.add(cand.hash);
-          return { success: true, remarked };
-        }
-        if (debug.submitErrors.length < 5) {
-          debug.submitErrors.push({ proto, status: submitResult.status, body: submitResult.body });
-        }
-        // رد شد (مثلاً تکراری بود سمت سرور)، برو سراغ کاندید بعدی همین دسته
       }
+      return batch;
     }
 
-    // هر اجرا تا CONFIGS_PER_RUN تا کانفیگ ثبت می‌کنه
-    for (let i = 0; i < CONFIGS_PER_RUN && progress.total < DAILY_TOTAL; i++) {
-      const tryOrder = ORDER.filter(p => progress[p] < REQUIRED[p]);
-      if (tryOrder.length === 0) tryOrder.push("vless");
+    // تست سلامت یک کاندید: Xray برای همه (به‌جز hy2 وقتی پشتیبانی نشه)
+    async function checkCandidate({ rawUrl, proto }, port) {
+      const remarked = setRemark(rawUrl, REMARK_PREFIX);
+      let healthy = false;
+      let reason = null;
 
-      let submittedProto = null;
-      for (const proto of tryOrder) {
-        const result = await tryCategory(proto);
-        if (result.success) { submittedProto = proto; break; }
+      if (proto === "hy2" && !hy2Xray) {
+        const hp = parseHostPort(rawUrl, "hy2");
+        if (!hp) {
+          reason = "parseHostPort failed";
+        } else {
+          const r = await isHealthy(hp.host, hp.port);
+          healthy = r.healthy;
+          reason = r.reason;
+        }
+      } else {
+        const outbound = parseToOutbound(rawUrl, proto);
+        if (!outbound) {
+          reason = "xray parse failed";
+        } else {
+          const ms = await realDelay(outbound, port);
+          healthy = ms !== null;
+          reason = healthy ? null : `no 204 within ${MAX_DELAY_MS}ms`;
+          if (healthy && debug.delays.length < 10) debug.delays.push({ proto, ms });
+        }
       }
-      if (!submittedProto) break; // دیگه کاندید سالمی نمونده
 
-      progress[submittedProto]++;
-      progress.total++;
-      submissions.push(submittedProto);
-      await saveState(state, usedSet); // بعد از هر ثبت ذخیره کن
+      if (!healthy && debug.healthErrors.length < 5) {
+        debug.healthErrors.push({ proto, reason, url: rawUrl.slice(0, 60) });
+      }
+      return { healthy, remarked };
+    }
+
+    // 3) حلقه‌ی اصلی: دسته‌های موازی تست و ثبت تا رسیدن به سقف اجرا
+    let testsLeft = MAX_TESTS_PER_RUN;
+    let submittedThisRun = 0;
+
+    while (submittedThisRun < CONFIGS_PER_RUN && progress.total < DAILY_TOTAL && testsLeft > 0) {
+      const open = ORDER.filter(p => progress[p] < REQUIRED[p]);
+      if (open.length === 0) break;
+
+      const batch = takeBatch(open, Math.min(PARALLEL_TESTS, testsLeft));
+      if (batch.length === 0) break; // دیگه کاندیدی نمونده
+
+      testsLeft -= batch.length;
+      debug.tests += batch.length;
+
+      const results = await Promise.all(
+        batch.map((c, i) => checkCandidate(c, BASE_PORT + i))
+      );
+
+      // ثبت به ترتیب کاندیدها؛ کاندیدهای سالم که جا نشدن در این اجرا، برای بعد می‌مونن
+      for (let i = 0; i < batch.length; i++) {
+        if (submittedThisRun >= CONFIGS_PER_RUN || progress.total >= DAILY_TOTAL) break;
+        const { proto, hash } = batch[i];
+        const r = results[i];
+        if (!r.healthy) continue;
+        if (progress[proto] >= REQUIRED[proto]) continue;
+
+        const submitResult = await submitConfig(r.remarked);
+        if (!submitResult.ok) {
+          if (debug.submitErrors.length < 5) {
+            debug.submitErrors.push({ proto, status: submitResult.status, body: submitResult.body });
+          }
+          continue; // مثلاً تکراری بود سمت سرور
+        }
+
+        usedSet.add(hash);
+        progress[proto]++;
+        progress.total++;
+        submittedThisRun++;
+        submissions.push(proto);
+        await saveState(state, usedSet); // بعد از هر ثبت ذخیره کن
+      }
     }
 
     message = submissions.length > 0
@@ -180,6 +235,268 @@ async function main() {
       await appendFile(process.env.GITHUB_STEP_SUMMARY, "```\n" + (message ?? "error") + "\n```\n");
     }
   }
+}
+
+// ==== Xray: تست تاخیر واقعی ====
+
+// یک کانفیگ Xray با inbound محلی SOCKS می‌سازه
+function makeConfig(outbound, port) {
+  return {
+    log: { loglevel: "none" },
+    inbounds: [{ listen: "127.0.0.1", port, protocol: "socks", settings: { auth: "noauth", udp: false } }],
+    outbounds: [outbound]
+  };
+}
+
+// Xray رو اجرا می‌کنه، درخواست به TEST_URL رو از داخلش می‌فرسته و تاخیر رو برمی‌گردونه (ms) یا null
+async function realDelay(outbound, port) {
+  const dir = await mkdtemp(join(tmpdir(), "xray-"));
+  const file = join(dir, "config.json");
+  let proc = null;
+  try {
+    await writeFile(file, JSON.stringify(makeConfig(outbound, port)));
+    proc = spawn(XRAY_BIN, ["run", "-c", file], { stdio: "ignore" });
+    proc.on("error", () => {});
+    const exited = new Promise(resolve => proc.once("exit", resolve));
+
+    if (!(await waitForPort(port))) return null;
+
+    const { stdout } = await execFileP("curl", [
+      "-s", "-o", "/dev/null",
+      "-w", "%{http_code} %{time_total}",
+      "--max-time", "3",
+      "-x", `socks5h://127.0.0.1:${port}`,
+      TEST_URL
+    ]).catch(e => ({ stdout: e.stdout || "" }));
+
+    const [code, t] = String(stdout).trim().split(" ");
+    const ms = Math.round(parseFloat(t) * 1000);
+    proc.kill();
+    await Promise.race([exited, sleep(2000)]);
+    return code === "204" && ms <= MAX_DELAY_MS ? ms : null;
+  } finally {
+    if (proc && proc.exitCode === null) {
+      proc.kill();
+      await Promise.race([new Promise(r => proc.once("exit", r)), sleep(2000)]);
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// بررسی می‌کنه Xray کانفیگ hysteria2 رو قبول می‌کنه یا نه
+async function detectHy2Support(debug) {
+  const outbound = buildHy2Outbound({ password: "probe", host: "127.0.0.1", port: 443, sni: "", insecure: false });
+  const dir = await mkdtemp(join(tmpdir(), "xray-probe-"));
+  const file = join(dir, "probe.json");
+  try {
+    await writeFile(file, JSON.stringify(makeConfig(outbound, 10799)));
+    await execFileP(XRAY_BIN, ["run", "-test", "-c", file]);
+    return true;
+  } catch (e) {
+    debug.hy2Probe = String(e.stderr || e.message || e).slice(0, 300);
+    return false;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function waitForPort(port, timeoutMs = 3000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (await portOpen(port)) return true;
+    await sleep(100);
+  }
+  return false;
+}
+
+function portOpen(port) {
+  return new Promise(resolve => {
+    const s = connect({ host: "127.0.0.1", port });
+    s.once("connect", () => { s.destroy(); resolve(true); });
+    s.once("error", () => { s.destroy(); resolve(false); });
+  });
+}
+
+// ==== تبدیل URL کانفیگ به outbound ی Xray ====
+
+function parseToOutbound(url, proto) {
+  try {
+    if (proto === "vmess") return parseVmess(url);
+    if (proto === "ss") return parseSSOutbound(url);
+
+    const u = new URL(url);
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    const port = Number(u.port);
+    const q = u.searchParams;
+    const secret = decodeURIComponent(u.username);
+
+    if (proto === "vless") {
+      return {
+        protocol: "vless",
+        settings: {
+          vnext: [{ address: host, port, users: [{ id: secret, encryption: "none", flow: q.get("flow") || undefined }] }]
+        },
+        streamSettings: buildStream(streamParamsFromQuery(q, host, "none"))
+      };
+    }
+    if (proto === "trojan") {
+      return {
+        protocol: "trojan",
+        settings: { servers: [{ address: host, port, password: secret }] },
+        streamSettings: buildStream(streamParamsFromQuery(q, host, "tls"))
+      };
+    }
+    if (proto === "hy2") {
+      const insecure = q.get("insecure");
+      return buildHy2Outbound({
+        password: secret,
+        host,
+        port,
+        sni: q.get("sni"),
+        insecure: insecure === "1" || insecure === "true"
+      });
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+function streamParamsFromQuery(q, address, defaultSecurity) {
+  const insecure = q.get("allowInsecure") || q.get("insecure");
+  return {
+    address,
+    type: q.get("type"),
+    security: q.get("security") || defaultSecurity,
+    sni: q.get("sni"),
+    host: q.get("host"),
+    path: q.get("path"),
+    fp: q.get("fp"),
+    alpn: q.get("alpn"),
+    pbk: q.get("pbk"),
+    sid: q.get("sid"),
+    spx: q.get("spx"),
+    serviceName: q.get("serviceName"),
+    allowInsecure: insecure === "1" || insecure === "true"
+  };
+}
+
+function parseVmess(url) {
+  const j = JSON.parse(atobUnicode(url.slice("vmess://".length)));
+  const address = j.add;
+  return {
+    protocol: "vmess",
+    settings: {
+      vnext: [{
+        address,
+        port: Number(j.port),
+        users: [{ id: j.id, alterId: Number(j.aid) || 0, security: j.scy || "auto" }]
+      }]
+    },
+    streamSettings: buildStream({
+      address,
+      type: j.net,
+      security: j.tls,
+      sni: j.sni,
+      host: j.host,
+      path: j.path,
+      alpn: j.alpn,
+      fp: j.fp
+    })
+  };
+}
+
+function parseSSOutbound(url) {
+  const body = url.slice("ss://".length).split("#")[0].split("?")[0];
+  let method, password, hp;
+  const at = body.lastIndexOf("@");
+  if (at >= 0) {
+    // فرمت SIP002: base64(method:pass)@host:port  یا  method:pass@host:port
+    let userinfo = body.slice(0, at);
+    if (!userinfo.includes(":")) userinfo = atobUnicode(userinfo);
+    const i = userinfo.indexOf(":");
+    method = userinfo.slice(0, i);
+    password = decodeURIComponent(userinfo.slice(i + 1));
+    hp = body.slice(at + 1);
+  } else {
+    // فرمت قدیمی: base64(method:pass@host:port)
+    const decoded = atobUnicode(body);
+    const at2 = decoded.lastIndexOf("@");
+    const userinfo = decoded.slice(0, at2);
+    const i = userinfo.indexOf(":");
+    method = userinfo.slice(0, i);
+    password = userinfo.slice(i + 1);
+    hp = decoded.slice(at2 + 1);
+  }
+  const { host, port } = splitHostPort(hp);
+  return {
+    protocol: "shadowsocks",
+    settings: { servers: [{ address: host, port, method, password }] }
+  };
+}
+
+// تنظیمات transport و security برای Xray
+function buildStream(p) {
+  const NETWORK_MAP = {
+    tcp: "tcp", raw: "tcp", ws: "ws", grpc: "grpc", h2: "http", http: "http",
+    httpupgrade: "httpupgrade", xhttp: "xhttp", splithttp: "xhttp"
+  };
+  const network = NETWORK_MAP[(p.type || "tcp").toLowerCase()];
+  if (!network) throw new Error("unsupported network: " + p.type);
+
+  const stream = { network };
+  const security = (p.security || "none").toLowerCase();
+
+  if (security === "tls") {
+    stream.security = "tls";
+    stream.tlsSettings = {
+      serverName: p.sni || p.host || p.address,
+      allowInsecure: p.allowInsecure === true,
+      alpn: p.alpn ? p.alpn.split(",") : undefined,
+      fingerprint: p.fp || undefined
+    };
+  } else if (security === "reality") {
+    stream.security = "reality";
+    stream.realitySettings = {
+      serverName: p.sni || p.address,
+      publicKey: p.pbk,
+      shortId: p.sid || "",
+      spiderX: p.spx || "/",
+      fingerprint: p.fp || "chrome"
+    };
+  }
+
+  if (network === "ws") {
+    stream.wsSettings = { path: p.path || "/", headers: p.host ? { Host: p.host } : undefined };
+  } else if (network === "grpc") {
+    stream.grpcSettings = { serviceName: p.serviceName || "" };
+  } else if (network === "httpupgrade") {
+    stream.httpupgradeSettings = { path: p.path || "/", host: p.host || "" };
+  } else if (network === "http") {
+    stream.httpSettings = { path: p.path || "/", host: p.host ? [p.host] : [] };
+  } else if (network === "xhttp") {
+    stream.xhttpSettings = { path: p.path || "/", host: p.host || "" };
+  }
+  return stream;
+}
+
+// outbound برای hysteria2 (Xray با پروتکل hysteria نسخه 2)
+// نکته: اگه تست پشتیبانی hy2 منفی بود، باید schema این بخش رو با داکیومنت نسخه‌ی Xray که pin شده چک کرد
+function buildHy2Outbound({ password, host, port, sni, insecure }) {
+  return {
+    protocol: "hysteria",
+    settings: { version: 2, address: host, port },
+    streamSettings: {
+      network: "hysteria",
+      security: "tls",
+      tlsSettings: {
+        serverName: sni || host,
+        allowInsecure: insecure,
+        alpn: ["h3"]
+      },
+      hysteriaSettings: { version: 2, auth: password }
+    }
+  };
 }
 
 // ==== تشخیص پروتکل و پارس منابع ====
@@ -220,7 +537,7 @@ function setRemark(url, remark) {
   return base + "#" + encodeURIComponent(remark);
 }
 
-// ==== استخراج host:port برای تست سلامت ====
+// ==== استخراج host:port برای تست TCP (hy2 وقتی Xray پشتیبانی نکنه) ====
 
 function parseHostPort(url, proto) {
   try {
@@ -231,7 +548,7 @@ function parseHostPort(url, proto) {
     if (proto === "ss") {
       return parseSS(url);
     }
-    // vless / trojan: proto://userinfo@host:port?query#frag
+    // vless / trojan / hy2: proto://userinfo@host:port?query#frag
     const withoutProto = url.slice(url.indexOf("://") + 3);
     const atIdx = withoutProto.indexOf("@");
     const afterAt = atIdx >= 0 ? withoutProto.slice(atIdx + 1) : withoutProto;
@@ -246,11 +563,9 @@ function parseSS(url) {
   const withoutProto = url.slice("ss://".length).split("#")[0];
   const atIdx = withoutProto.indexOf("@");
   if (atIdx >= 0) {
-    // فرمت مدرن: base64(method:pass)@host:port
     const afterAt = withoutProto.slice(atIdx + 1).split("?")[0];
     return splitHostPort(afterAt);
   }
-  // فرمت قدیمی: base64(method:pass@host:port)
   const decoded = atobUnicode(withoutProto);
   const atIdx2 = decoded.indexOf("@");
   const afterAt = decoded.slice(atIdx2 + 1);
@@ -271,7 +586,7 @@ function splitHostPort(hostPortPart) {
   return { host, port };
 }
 
-// ==== تست سلامت TCP ====
+// ==== تست TCP (فقط برای hy2 در حالت fallback) ====
 
 function isHealthy(host, port, timeoutMs = HEALTH_TIMEOUT_MS) {
   return new Promise(resolve => {
@@ -289,7 +604,7 @@ function isHealthy(host, port, timeoutMs = HEALTH_TIMEOUT_MS) {
   });
 }
 
-// ==== کمکی‌های base64 یونیکد ====
+// ==== کمکی‌ها ====
 
 function atobUnicode(b64) {
   const binary = atob(b64);
@@ -315,6 +630,10 @@ function shuffle(arr) {
     [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 // ==== ثبت کانفیگ در Mahsa Server ====
