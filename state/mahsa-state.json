@@ -1,1 +1,20 @@
-{"used": [], "progress": {}}
+{
+  "used": [
+    "3651793056b3d357fc8670c497f4951adcabdab9a7ef29bd44272fe405e13d24",
+    "7f54b18946f926d5ad5a653e48c96764d24c9421677203027813730aac062017",
+    "977cae5cd60dd769cdf58e404e1dff8a54514620fd557c1fd814199a05dcbc9a",
+    "e73cff5b64b0ecee1d4eafe0c8874baa9f49ac83c7bc62fc8a12b81a287beef7",
+    "e5ef6422622bc75c0e5eb23e61bb82a902676acbe40b1a386340083ec86869b5",
+    "73597e21967dffcef73a282100ae00bb3d3989c6729052728c02f242cf4d5f67"
+  ],
+  "progress": {
+    "2026-11-29": {
+      "vless": 6,
+      "ss": 0,
+      "trojan": 0,
+      "hy2": 0,
+      "vmess": 0,
+      "total": 6
+    }
+  }
+}
