@@ -1,13 +1,16 @@
 // ============================================================
 // Mahsa Server Auto Config Submitter (نسخه GitHub Actions)
-// - هر بار که اجرا میشه تا 50 کانفیگ ثبت می‌کنه (workflow هر ساعت صدا می‌زنه)
+// - هر بار که اجرا میشه تا 50 کانفیگ ثبت می‌کنه (workflow هر ساعت، دقیقه 34 صدا می‌زنه)
 // - از منابع (SOURCES) کانفیگ می‌گیره و بر اساس پروتکل دسته‌بندی می‌کنه
 // - سهمیه روزانه: 300 vless, 200 ss, 200 trojan, 200 hy2, 100 vmess = 1000 (کمبود با vless پر میشه)
-// - پیشرفت سهمیه‌ی هر روز و لیست کانفیگ‌های استفاده‌شده در فایل state نگه داشته میشه
-// - اول اسم (remark) رو با فرمت سخت‌گیرانه عوض می‌کنه
+// - اسم (remark) رو با فرمت سخت‌گیرانه عوض می‌کنه
 // - تست سلامت با Xray: هر کانفیگ از داخل یک inbound محلی به TEST_URL فرستاده میشه
-//   و اگه تاخیر بیشتر از MAX_DELAY_MS باشه یا شکست بخوره، حذف میشه
+//   و اگه تاخیر بیشتر از MAX_DELAY_MS باشه یا شکست بخوره، ناسالم حساب میشه
 // - hy2: اگه Xray پشتیبانیش کنه با همون تست Xray سنجیده میشه، وگرنه فقط تست TCP
+// - وضعیت در فایل state نگه داشته میشه:
+//   used: کانفیگ‌های ثبت‌شده (دائمی)
+//   rejected: کانفیگ‌هایی که سرور با 400 رد کرده (دائمی، چون تکراری یا نامعتبرن)
+//   failed: کانفیگ‌های ناسالم با زمان ثبت؛ بعد از FAILED_TTL_MS دوباره امتحان میشن
 // - تست‌ها موازی اجرا میشن (PARALLEL_TESTS) و تعدادشون در هر اجرا محدوده (MAX_TESTS_PER_RUN)
 // ============================================================
 
@@ -32,7 +35,8 @@ const CONFIGS_PER_RUN = 50;
 const TEST_URL = "https://www.gstatic.com/generate_204";
 const MAX_DELAY_MS = 1500;
 const PARALLEL_TESTS = 8;
-const MAX_TESTS_PER_RUN = 200;
+const MAX_TESTS_PER_RUN = 600;
+const FAILED_TTL_MS = 12 * 60 * 60 * 1000; // 12 ساعت
 const BASE_PORT = 10800;
 const HEALTH_TIMEOUT_MS = 3000; // تست TCP برای hy2 وقتی Xray پشتیبانی نکنه
 
@@ -51,18 +55,37 @@ function tehranDateKey() {
 async function loadState() {
   try {
     const s = JSON.parse(await readFile(STATE_FILE, "utf8"));
-    return { used: s.used || [], progress: s.progress || {} };
+    return {
+      used: s.used || [],
+      rejected: s.rejected || [],
+      failed: s.failed || {},
+      progress: s.progress || {}
+    };
   } catch {
-    return { used: [], progress: {} };
+    return { used: [], rejected: [], failed: {}, progress: {} };
   }
 }
 
-async function saveState(state, usedSet) {
-  // فقط پیشرفت امروز نگه‌داری میشه
+async function saveState(state, mem) {
   const today = tehranDateKey();
+  const now = Date.now();
+
+  // فقط پیشرفت امروز نگه‌داری میشه
   const progress = {};
   if (state.progress[today]) progress[today] = state.progress[today];
-  const out = { used: [...usedSet], progress };
+
+  // ناسالم‌های منقضی‌شده دیگه لازم نیستن
+  const failed = {};
+  for (const [hash, ts] of mem.failed) {
+    if (now - ts < FAILED_TTL_MS) failed[hash] = ts;
+  }
+
+  const out = {
+    used: [...mem.used],
+    rejected: [...mem.rejected],
+    failed,
+    progress
+  };
   await mkdir(dirname(STATE_FILE), { recursive: true });
   await writeFile(STATE_FILE, JSON.stringify(out, null, 2) + "\n");
 }
@@ -77,8 +100,17 @@ async function main() {
   const today = tehranDateKey();
   state.progress[today] ??= { vless: 0, ss: 0, trojan: 0, hy2: 0, vmess: 0, total: 0 };
   const progress = state.progress[today];
-  const usedSet = new Set(state.used);
-  const debug = { sources: [], submitErrors: [], healthErrors: [], delays: [], tests: 0, hy2Mode: null };
+
+  const mem = {
+    used: new Set(state.used),
+    rejected: new Set(state.rejected),
+    failed: new Map(Object.entries(state.failed).map(([h, ts]) => [h, Number(ts)]))
+  };
+
+  const debug = {
+    sources: [], submitErrors: [], healthErrors: [], delays: [],
+    tests: 0, rejectedThisRun: 0, failedThisRun: 0, hy2Mode: null
+  };
   const submissions = [];
   let message;
 
@@ -117,12 +149,19 @@ async function main() {
     const cursors = { vless: 0, ss: 0, trojan: 0, hy2: 0, vmess: 0 };
     const seenNow = new Set();
 
-    // یکی کاندید بده که در این اجرا قبلاً دیده نشده و قبلاً ثبت نشده
+    // کاندیدی که نباید امتحان بشه: ثبت‌شده، ردشده، یا ناسالم و هنوز در TTL
+    function isSkipped(hash) {
+      if (seenNow.has(hash) || mem.used.has(hash) || mem.rejected.has(hash)) return true;
+      const ts = mem.failed.get(hash);
+      return ts !== undefined && Date.now() - ts < FAILED_TTL_MS;
+    }
+
+    // یکی کاندید بده که امتحان نشده باشه
     function nextCandidate(proto) {
       while (cursors[proto] < pools[proto].length) {
         const rawUrl = pools[proto][cursors[proto]++];
         const hash = sha256(rawUrl);
-        if (seenNow.has(hash) || usedSet.has(hash)) continue;
+        if (isSkipped(hash)) continue;
         seenNow.add(hash);
         return { rawUrl, hash, proto };
       }
@@ -147,7 +186,7 @@ async function main() {
       return batch;
     }
 
-    // تست سلامت یک کاندید: Xray برای همه (به‌جز hy2 وقتی پشتیبانی نشه)
+    // تست سلامت یک کاندید
     async function checkCandidate({ rawUrl, proto }, port) {
       const remarked = setRemark(rawUrl, REMARK_PREFIX);
       let healthy = false;
@@ -198,7 +237,15 @@ async function main() {
         batch.map((c, i) => checkCandidate(c, BASE_PORT + i))
       );
 
-      // ثبت به ترتیب کاندیدها؛ کاندیدهای سالم که جا نشدن در این اجرا، برای بعد می‌مونن
+      // ناسالم‌ها همین‌جا ثبت میشن تا تا 12 ساعت دوباره تست نشن
+      for (let i = 0; i < batch.length; i++) {
+        if (!results[i].healthy) {
+          mem.failed.set(batch[i].hash, Date.now());
+          debug.failedThisRun++;
+        }
+      }
+
+      // ثبت به ترتیب کاندیدها
       for (let i = 0; i < batch.length; i++) {
         if (submittedThisRun >= CONFIGS_PER_RUN || progress.total >= DAILY_TOTAL) break;
         const { proto, hash } = batch[i];
@@ -207,28 +254,34 @@ async function main() {
         if (progress[proto] >= REQUIRED[proto]) continue;
 
         const submitResult = await submitConfig(r.remarked);
-        if (!submitResult.ok) {
+        if (submitResult.ok) {
+          mem.used.add(hash);
+          progress[proto]++;
+          progress.total++;
+          submittedThisRun++;
+          submissions.push(proto);
+        } else {
+          // 400 یعنی سرور دائماً رد کرده (تکراری یا نامعتبر)؛ بقیه‌ی خطاها (شبکه، 5xx) دوباره امتحان میشن
+          if (submitResult.status === 400) {
+            mem.rejected.add(hash);
+            debug.rejectedThisRun++;
+          }
           if (debug.submitErrors.length < 5) {
             debug.submitErrors.push({ proto, status: submitResult.status, body: submitResult.body });
           }
-          continue; // مثلاً تکراری بود سمت سرور
         }
-
-        usedSet.add(hash);
-        progress[proto]++;
-        progress.total++;
-        submittedThisRun++;
-        submissions.push(proto);
-        await saveState(state, usedSet); // بعد از هر ثبت ذخیره کن
       }
+
+      // بعد از هر دسته ذخیره کن
+      await saveState(state, mem);
     }
 
     message = submissions.length > 0
       ? `ثبت شد: ${submissions.length} کانفیگ (${submissions.join(", ")}) — امروز: ${progress.total}/${DAILY_TOTAL}`
       : `هیچ کاندید سالمی برای ثبت پیدا نشد — امروز: ${progress.total}/${DAILY_TOTAL}`;
   } finally {
-    // حتی اگر خطایی وسط کار پیش بیاد، وضعیت ذخیره بشه تا کانفیگ‌های ثبت‌شده دوباره ثبت نشن
-    await saveState(state, usedSet);
+    // حتی اگر خطایی وسط کار پیش بیاد، وضعیت ذخیره بشه
+    await saveState(state, mem);
     const full = `${message ?? "اجرا با خطا تموم شد"}\n${JSON.stringify(progress)}\n\nDEBUG:\n${JSON.stringify(debug, null, 2)}`;
     console.log(full);
     if (process.env.GITHUB_STEP_SUMMARY) {
@@ -275,7 +328,7 @@ async function realDelay(outbound, port) {
     await Promise.race([exited, sleep(2000)]);
     return code === "204" && ms <= MAX_DELAY_MS ? ms : null;
   } finally {
-    if (proc && proc.exitCode === null) {
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
       proc.kill();
       await Promise.race([new Promise(r => proc.once("exit", r)), sleep(2000)]);
     }
@@ -283,17 +336,18 @@ async function realDelay(outbound, port) {
   }
 }
 
-// بررسی می‌کنه Xray کانفیگ hysteria2 رو قبول می‌کنه یا نه
+// بررسی می‌کنه Xray کانفیگ hysteria2 رو قبول می‌کنه یا نه؛ خروجی کامل خطا توی debug ذخیره میشه
 async function detectHy2Support(debug) {
   const outbound = buildHy2Outbound({ password: "probe", host: "127.0.0.1", port: 443, sni: "", insecure: false });
   const dir = await mkdtemp(join(tmpdir(), "xray-probe-"));
   const file = join(dir, "probe.json");
   try {
     await writeFile(file, JSON.stringify(makeConfig(outbound, 10799)));
-    await execFileP(XRAY_BIN, ["run", "-test", "-c", file]);
+    const { stdout, stderr } = await execFileP(XRAY_BIN, ["run", "-test", "-c", file]);
+    debug.hy2Probe = `OK\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`.slice(0, 1500);
     return true;
   } catch (e) {
-    debug.hy2Probe = String(e.stderr || e.message || e).slice(0, 300);
+    debug.hy2Probe = `FAILED (code ${e.code})\nSTDOUT:\n${String(e.stdout || "")}\nSTDERR:\n${String(e.stderr || "")}`.slice(0, 1500);
     return false;
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -481,7 +535,7 @@ function buildStream(p) {
 }
 
 // outbound برای hysteria2 (Xray با پروتکل hysteria نسخه 2)
-// نکته: اگه تست پشتیبانی hy2 منفی بود، باید schema این بخش رو با داکیومنت نسخه‌ی Xray که pin شده چک کرد
+// اگه probe شکست بخوره، باید schema این بخش رو با داکیومنت نسخه‌ی Xray که pin شده چک کرد
 function buildHy2Outbound({ password, host, port, sni, insecure }) {
   return {
     protocol: "hysteria",
