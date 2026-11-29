@@ -1,0 +1,47 @@
+name: Mahsa Auto Config Submitter
+
+on:
+  schedule:
+    # هر ساعت (UTC). با سقف 50 کانفیگ در هر اجرا، سهمیه‌ی 100 روزانه معمولاً در چند اجرای اول پر میشه و بقیه‌ی اجراها کاری نمی‌کنن
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mahsa-submitter
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run submitter
+        env:
+          MAHSA_API_KEY: ${{ secrets.MAHSA_API_KEY }}
+          SOURCES: ${{ vars.SOURCES }}
+          STATE_FILE: state/mahsa-state.json
+        run: node scripts/mahsa.mjs
+
+      - name: Commit state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/mahsa-state.json
+          if git diff --cached --quiet; then
+            echo "no state change"
+          else
+            git commit -m "chore: update mahsa state"
+            git push
+          fi
