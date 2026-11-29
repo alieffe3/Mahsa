@@ -1,17 +1,18 @@
 // ============================================================
 // Mahsa Server Auto Config Submitter (نسخه GitHub Actions)
 // - هر بار که اجرا میشه تا 50 کانفیگ ثبت می‌کنه (workflow هر ساعت، دقیقه 34 صدا می‌زنه)
-// - از منابع (SOURCES) کانفیگ می‌گیره و بر اساس پروتکل دسته‌بندی می‌کنه
+// - از منابع (SOURCES) کانفیگ می‌گیره؛ منابع می‌تونن لیست لینک (base64 یا متن) یا فایل sing-box JSON باشن
 // - سهمیه روزانه: 300 vless, 200 ss, 200 trojan, 200 hy2, 100 vmess = 1000 (کمبود با vless پر میشه)
 // - اسم (remark) رو با فرمت سخت‌گیرانه عوض می‌کنه
 // - تست سلامت با Xray: هر کانفیگ از داخل یک inbound محلی به TEST_URL فرستاده میشه
 //   و اگه تاخیر بیشتر از MAX_DELAY_MS باشه یا شکست بخوره، ناسالم حساب میشه
 // - hy2: اگه Xray پشتیبانیش کنه با همون تست Xray سنجیده میشه، وگرنه فقط تست TCP
-// - کلید هر کانفیگ = پروتکل + host + port + credential (بدون remark)، تا کانفیگ‌های تکراری با اسم متفاوت دوباره تست نشن
-// - وضعیت در فایل state نگه داشته میشه:
+// - هویت هر کانفیگ = پروتکل + host + port + credential (بدون remark)
+// - وضعیت در فایل state (داخل ریپو) نگه داشته میشه:
 //   used: کانفیگ‌های ثبت‌شده (دائمی)
-//   rejected: کانفیگ‌هایی که سرور با 400 رد کرده (دائمی، چون تکراری یا نامعتبرن)
-//   failed: کانفیگ‌های ناسالم با زمان ثبت؛ بعد از FAILED_TTL_MS دوباره امتحان میشن
+//   rejected: کانفیگ‌هایی که سرور با 400 رد کرده (دائمی)
+// - ناسالم‌ها در فایل جدا (FAILED_FILE) نگه داشته میشن که workflow اون رو با actions/cache ذخیره می‌کنه،
+//   تا commit ها کوچیک بمونن. هر ناسالم FAILED_TTL_MS دوباره امتحان میشه
 // - تست‌ها موازی اجرا میشن (PARALLEL_TESTS) و تعدادشون در هر اجرا محدوده (MAX_TESTS_PER_RUN)
 // ============================================================
 
@@ -37,9 +38,10 @@ const TEST_URL = "https://www.gstatic.com/generate_204";
 const MAX_DELAY_MS = 1500;
 const PARALLEL_TESTS = 8;
 const MAX_TESTS_PER_RUN = 600;
-const FAILED_TTL_MS = 12 * 60 * 60 * 1000; // 12 ساعت
 const BASE_PORT = 10800;
 const HEALTH_TIMEOUT_MS = 3000; // تست TCP برای hy2 وقتی Xray پشتیبانی نکنه
+const FAILED_FILE = process.env.FAILED_FILE || "cache/mahsa-failed.json";
+const FAILED_TTL_MS = 12 * 60 * 60 * 1000; // ناسالم‌ها 12 ساعت کنار گذاشته میشن
 
 // ==== وضعیت (state) ====
 
@@ -56,39 +58,51 @@ function tehranDateKey() {
 async function loadState() {
   try {
     const s = JSON.parse(await readFile(STATE_FILE, "utf8"));
-    return {
-      used: s.used || [],
-      rejected: s.rejected || [],
-      failed: s.failed || {},
-      progress: s.progress || {}
-    };
+    // کلید failed از نسخه‌های قبلی عمداً خونده نمیشه
+    return { used: s.used || [], rejected: s.rejected || [], progress: s.progress || {} };
   } catch {
-    return { used: [], rejected: [], failed: {}, progress: {} };
+    return { used: [], rejected: [], progress: {} };
   }
 }
 
 async function saveState(state, mem) {
-  const today = tehranDateKey();
-  const now = Date.now();
-
   // فقط پیشرفت امروز نگه‌داری میشه
+  const today = tehranDateKey();
   const progress = {};
   if (state.progress[today]) progress[today] = state.progress[today];
-
-  // ناسالم‌های منقضی‌شده دیگه لازم نیستن
-  const failed = {};
-  for (const [hash, ts] of mem.failed) {
-    if (now - ts < FAILED_TTL_MS) failed[hash] = ts;
-  }
 
   const out = {
     used: [...mem.used],
     rejected: [...mem.rejected],
-    failed,
     progress
   };
   await mkdir(dirname(STATE_FILE), { recursive: true });
   await writeFile(STATE_FILE, JSON.stringify(out, null, 2) + "\n");
+}
+
+// ==== ناسالم‌ها (کش GitHub Actions) ====
+
+// فقط ورودی‌های منقضی‌نشده برمی‌گردونه
+async function loadFailed() {
+  const map = new Map();
+  try {
+    const data = JSON.parse(await readFile(FAILED_FILE, "utf8"));
+    const now = Date.now();
+    for (const [hash, ts] of Object.entries(data)) {
+      if (now - Number(ts) < FAILED_TTL_MS) map.set(hash, Number(ts));
+    }
+  } catch {}
+  return map;
+}
+
+async function saveFailed(failed) {
+  const now = Date.now();
+  const out = {};
+  for (const [hash, ts] of failed) {
+    if (now - ts < FAILED_TTL_MS) out[hash] = ts;
+  }
+  await mkdir(dirname(FAILED_FILE), { recursive: true });
+  await writeFile(FAILED_FILE, JSON.stringify(out) + "\n");
 }
 
 // ==== کار اصلی ====
@@ -105,12 +119,12 @@ async function main() {
   const mem = {
     used: new Set(state.used),
     rejected: new Set(state.rejected),
-    failed: new Map(Object.entries(state.failed).map(([h, ts]) => [h, Number(ts)]))
+    failed: await loadFailed()
   };
 
   const debug = {
     sources: [], submitErrors: [], healthErrors: [], delays: [],
-    tests: 0, rejectedThisRun: 0, failedThisRun: 0, hy2Mode: null
+    tests: 0, rejectedThisRun: 0, unhealthyThisRun: 0, hy2Mode: null
   };
   const submissions = [];
   let message;
@@ -126,16 +140,31 @@ async function main() {
     for (const src of sources) {
       try {
         const res = await fetch(src, { signal: AbortSignal.timeout(20000) });
-        let text = await res.text();
+        const text = await res.text();
         const rawLen = text.length;
-        text = maybeDecodeBase64(text);
+
+        let lines;
+        let format;
+        const jsonUris = extractFromJson(text);
+        if (jsonUris) {
+          lines = jsonUris;
+          format = "singbox";
+        } else {
+          lines = maybeDecodeBase64(text).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+          format = "text";
+        }
+
         let lineCount = 0;
-        for (const line of text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)) {
+        let parsed = 0;
+        for (const line of lines) {
           lineCount++;
           const proto = detectProtocol(line);
-          if (proto) pools[proto].push(line);
+          if (proto) {
+            pools[proto].push(line);
+            parsed++;
+          }
         }
-        debug.sources.push({ src, status: res.status, rawLen, lineCount });
+        debug.sources.push({ src, status: res.status, rawLen, format, lineCount, parsed });
       } catch (e) {
         debug.sources.push({ src, error: String(e) });
       }
@@ -150,7 +179,7 @@ async function main() {
     const cursors = { vless: 0, ss: 0, trojan: 0, hy2: 0, vmess: 0 };
     const seenNow = new Set();
 
-    // کاندیدی که نباید امتحان بشه: ثبت‌شده، ردشده، یا ناسالم و هنوز در TTL
+    // کاندیدی که نباید امتحان بشه: قبلاً ثبت‌شده، ردشده، یا داخل همین اجرا دیده‌شده
     function isSkipped(hash) {
       if (seenNow.has(hash) || mem.used.has(hash) || mem.rejected.has(hash)) return true;
       const ts = mem.failed.get(hash);
@@ -238,11 +267,10 @@ async function main() {
         batch.map((c, i) => checkCandidate(c, BASE_PORT + i))
       );
 
-      // ناسالم‌ها همین‌جا ثبت میشن تا تا 12 ساعت دوباره تست نشن
       for (let i = 0; i < batch.length; i++) {
         if (!results[i].healthy) {
+          debug.unhealthyThisRun++;
           mem.failed.set(batch[i].hash, Date.now());
-          debug.failedThisRun++;
         }
       }
 
@@ -262,7 +290,7 @@ async function main() {
           submittedThisRun++;
           submissions.push(proto);
         } else {
-          // 400 یعنی سرور دائماً رد کرده (تکراری یا نامعتبر)؛ بقیه‌ی خطاها (شبکه، 5xx) دوباره امتحان میشن
+          // 400 یعنی سرور دائماً رد کرده؛ بقیه‌ی خطاها (شبکه، 5xx) در اجرای بعدی دوباره امتحان میشن
           if (submitResult.status === 400) {
             mem.rejected.add(hash);
             debug.rejectedThisRun++;
@@ -275,6 +303,7 @@ async function main() {
 
       // بعد از هر دسته ذخیره کن
       await saveState(state, mem);
+      await saveFailed(mem.failed);
     }
 
     message = submissions.length > 0
@@ -283,11 +312,144 @@ async function main() {
   } finally {
     // حتی اگر خطایی وسط کار پیش بیاد، وضعیت ذخیره بشه
     await saveState(state, mem);
+    await saveFailed(mem.failed);
     const full = `${message ?? "اجرا با خطا تموم شد"}\n${JSON.stringify(progress)}\n\nDEBUG:\n${JSON.stringify(debug, null, 2)}`;
     console.log(full);
     if (process.env.GITHUB_STEP_SUMMARY) {
       await appendFile(process.env.GITHUB_STEP_SUMMARY, "```\n" + (message ?? "error") + "\n```\n");
     }
+  }
+}
+
+// ==== منابع sing-box (JSON) ====
+
+// اگه متن JSON باشه و outbounds داشته باشه، لیست URI برمی‌گردونه؛ وگرنه null
+function extractFromJson(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+
+  let data;
+  try {
+    data = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  const outboundLists = [];
+  if (Array.isArray(data)) {
+    // یا آرایه‌ای از کانفیگ‌ها، یا خود outboundها
+    if (data.some(x => x && x.server && x.type)) outboundLists.push(data);
+    else for (const c of data) if (c && Array.isArray(c.outbounds)) outboundLists.push(c.outbounds);
+  } else if (data && Array.isArray(data.outbounds)) {
+    outboundLists.push(data.outbounds);
+  }
+  if (outboundLists.length === 0) return null;
+
+  const uris = [];
+  for (const list of outboundLists) {
+    for (const o of list) {
+      const uri = singboxOutboundToUri(o);
+      if (uri) uris.push(uri);
+    }
+  }
+  return uris;
+}
+
+// تبدیل یک outbound sing-box به لینک استاندارد؛ برای selector/urltest/direct و موارد ناشناخته null
+function singboxOutboundToUri(o) {
+  try {
+    if (!o || !o.server || !o.server_port) return null;
+
+    const tag = encodeURIComponent(o.tag || "");
+    const host = o.server.includes(":") && !o.server.startsWith("[") ? `[${o.server}]` : o.server;
+    const port = o.server_port;
+    const tls = o.tls || {};
+    const reality = tls.reality || {};
+    const tr = o.transport || {};
+    const net = tr.type || "tcp";
+    const hostHeader = (tr.headers && tr.headers.Host) || "";
+    const path = net === "grpc" ? (tr.service_name || "") : (tr.path || "");
+    const sni = tls.server_name || "";
+    const alpn = Array.isArray(tls.alpn) ? tls.alpn.join(",") : "";
+    const fp = (tls.utls && tls.utls.enabled && tls.utls.fingerprint) || "";
+
+    switch (o.type) {
+      case "shadowsocks": {
+        if (!o.method || !o.password) return null;
+        return `ss://${btoaUnicode(`${o.method}:${o.password}`)}@${host}:${port}#${tag}`;
+      }
+      case "vmess": {
+        if (!o.uuid) return null;
+        const json = {
+          v: "2",
+          ps: o.tag || "",
+          add: o.server,
+          port: String(port),
+          id: o.uuid,
+          aid: String(o.alter_id || 0),
+          scy: o.security || "auto",
+          net: net === "http" ? "h2" : net,
+          type: "none",
+          host: hostHeader,
+          path,
+          tls: tls.enabled ? "tls" : "",
+          sni,
+          alpn,
+          fp
+        };
+        return "vmess://" + btoaUnicode(JSON.stringify(json));
+      }
+      case "vless": {
+        if (!o.uuid) return null;
+        const params = new URLSearchParams();
+        params.set("encryption", "none");
+        params.set("type", net);
+        if (reality.enabled) {
+          params.set("security", "reality");
+          params.set("pbk", reality.public_key || "");
+          params.set("sid", reality.short_id || "");
+        } else if (tls.enabled) {
+          params.set("security", "tls");
+        } else {
+          params.set("security", "none");
+        }
+        if (sni) params.set("sni", sni);
+        if (fp) params.set("fp", fp);
+        if (alpn) params.set("alpn", alpn);
+        if (o.flow) params.set("flow", o.flow);
+        if (hostHeader) params.set("host", hostHeader);
+        if (path) params.set(net === "grpc" ? "serviceName" : "path", path);
+        if (tls.insecure) params.set("allowInsecure", "1");
+        return `vless://${o.uuid}@${host}:${port}?${params}#${tag}`;
+      }
+      case "trojan": {
+        if (!o.password) return null;
+        const params = new URLSearchParams();
+        params.set("security", "tls");
+        if (sni) params.set("sni", sni);
+        params.set("type", net);
+        if (hostHeader) params.set("host", hostHeader);
+        if (path) params.set("path", path);
+        if (fp) params.set("fp", fp);
+        if (tls.insecure) params.set("allowInsecure", "1");
+        return `trojan://${encodeURIComponent(o.password)}@${host}:${port}?${params}#${tag}`;
+      }
+      case "hysteria2": {
+        if (!o.password) return null;
+        const params = new URLSearchParams();
+        if (sni) params.set("sni", sni);
+        if (tls.insecure) params.set("insecure", "1");
+        if (o.obfs) {
+          params.set("obfs", o.obfs.type || "salamander");
+          params.set("obfs-password", o.obfs.password || "");
+        }
+        return `hysteria2://${encodeURIComponent(o.password)}@${host}:${port}?${params}#${tag}`;
+      }
+      default:
+        return null;
+    }
+  } catch (e) {
+    return null;
   }
 }
 
