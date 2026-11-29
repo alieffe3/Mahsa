@@ -3,7 +3,7 @@ name: Mahsa Auto Config Submitter
 on:
   schedule:
     # هر ساعت (UTC). با سقف 50 کانفیگ در هر اجرا، سهمیه‌ی 100 روزانه معمولاً در چند اجرای اول پر میشه و بقیه‌ی اجراها کاری نمی‌کنن
-    - cron: "0 * * * *"
+    - cron: "34 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -26,11 +26,24 @@ jobs:
         with:
           node-version: 20
 
+      - name: Install Xray-core
+        env:
+          # نسخه‌ی Xray رو ثابت نگه می‌داریم؛ برای ارتقا، این مقدار رو عوض کن
+          XRAY_VERSION: v25.3.6
+        run: |
+          mkdir -p bin
+          curl -fsSL -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          unzip -o xray.zip xray -d bin
+          chmod +x bin/xray
+          rm -f xray.zip
+          bin/xray version
+
       - name: Run submitter
         env:
           MAHSA_API_KEY: ${{ secrets.MAHSA_API_KEY }}
           SOURCES: ${{ vars.SOURCES }}
           STATE_FILE: state/mahsa-state.json
+          XRAY_BIN: bin/xray
         run: node scripts/mahsa.mjs
 
       - name: Commit state
